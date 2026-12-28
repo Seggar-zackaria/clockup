@@ -1,0 +1,16 @@
+{
+  "name": "clickup-timer",
+  "version": "0.3.3",
+  "author": { "name": "zakaria" },
+  "description": "Log past work from chat, track time from the prompt, resume a task across sessions and check recent ClickUp comment mentions.",
+  "userConfig": {
+    "apiToken": {
+      "type": "string",
+      "title": "ClickUp personal API token",
+      "description": "Paste your personal token here in the masked plugin settings. Leave blank to stay disconnected.",
+      "sensitive": true,
+      "required": false
+    }
+  },
+  "types": "./types/index.d.ts"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "zakaria-mods",
+  "owner": { "name": "zakaria" },
+  "description": "Local Claude Code mods for zakaria.",
+  "plugins": [{ "name": "clickup-timer", "source": "./" }]
+}
