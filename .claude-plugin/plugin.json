@@ -1,6 +1,6 @@
 {
   "name": "clickup-timer",
-  "version": "0.3.3",
+  "version": "1.3.3",
   "author": { "name": "zakaria" },
   "description": "Log past work from chat, track time from the prompt, resume a task across sessions and check recent ClickUp comment mentions.",
   "userConfig": {

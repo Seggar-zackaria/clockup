@@ -9,7 +9,7 @@ ClockUp puts a timer above the Claude Code composer. Open **ClickUp** or type `/
 
 ## Install
 
-**Version 0.3.3** was tested with Claude Code **2.1.355**. Use that build or a newer version with [mod support](https://code.claude.com/docs/en/plugins/mods/overview). Check with `claude --version`. Older builds such as 2.1.317 reject the `tool.run` event and cannot load this release.
+**Version 1.3.3** was tested with Claude Code **2.1.358**. Use that build or a newer version with [mod support](https://code.claude.com/docs/en/plugins/mods/overview). Check with `claude --version`. Older builds such as 2.1.317 reject the `tool.run` event and cannot load this release.
 
 Run both commands in your terminal.
 
@@ -31,17 +31,18 @@ claude plugin install clickup-timer@zakaria-mods
 
 | What you want to do | In ClockUp |
 | --- | --- |
-| Time an existing task | Choose **Pick task** and paste a ClickUp URL or ID, or select a recent task, mention or assignment. Press **Start timer**. |
-| Create a task and start immediately | Open **New task**, choose a list or paste its link, check the destination and submit the title. The task is assigned to you. |
-| Continue tomorrow | Choose **Keep for folder** for an existing running task. Use **Resume** the next time you work there. |
+| Time an existing task | Press **Start** beside a task in **Up next**, or paste a ClickUp URL or ID into search, press Enter and choose **Start**. |
+| Track a subtask | Clear the search and press **▸** beside a parent task. Start a subtask directly or use **Add a subtask** to create one without starting a timer. |
+| Create a task and start immediately | Choose a list in **Settings**. Browse spaces, folders or shared lists. Return to **Tasks**, enter a title in search, press Enter, check the destination and choose **Create + start**. |
+| Continue tomorrow | Click a task name in **Up next** to remember it for this folder. Use **Resume** above the composer next time. |
 | Switch tasks | Stop the current timer explicitly, then start the selected task. Selecting a task alone records no time. |
-| Work without tracking | Choose **Mute this session** to quiet the idle reminder and skip auto-start. |
+| Work without tracking | Choose **Settings → Mute this session** to quiet the idle reminder and skip auto-start. |
 
 **Closing Claude leaves the timer running.** Use **Stop** when you finish. **Refresh** checks ClickUp for changes made elsewhere. Claude controls where the pane docks and can show it inline on narrow screens.
 
 ### If you often forget to start
 
-Auto-start is off by default. Select a task and choose **Enable for this task and folder**. On the first eligible typed prompt in a new session there, ClockUp checks that the task is open and the timer is idle. It never infers a task from your prompt. Stopping that task in ClockUp or choosing another task turns off the rule for that folder.
+Auto-start is off by default. Select a task and choose **Settings → Enable for this task and folder**. On the first eligible typed prompt in a new session there, ClockUp checks that the task is open and the timer is idle. It never infers a task from your prompt. Stopping that task in ClockUp or choosing another task turns off the rule for that folder.
 
 ## Log work after the fact
 

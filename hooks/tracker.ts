@@ -27,9 +27,10 @@ const minute = 60_000
 const blank = (): Screen => ({
   busy: '', error: '', note: '', muted: false, teams: [], team: null, status: null, selected: null,
   recent: [], assigned: null, list: null, checks: [], detail: null, mentionPage: 0, query: '', tab: 'tasks',
+  open: null, subs: {}, all: false, picker: null,
 })
 export function view($: EngineInterface) { return read($, screen) }
-const screen = atom({ plugin: 'clickup-timer', key: 'screen' } as const, blank())
+const screen = atom({ plugin: 'clickup-timer', key: 'screen' } as const, blank(), { shape: 'screen-3' })
 export function unique(tasks: (Task | null | undefined)[]) {
   const seen = new Set<string>()
   return tasks.filter((t): t is Task => {
@@ -40,6 +41,8 @@ export function unique(tasks: (Task | null | undefined)[]) {
 }
 const same = (a: Timer, b: Timer) => a.id === b.id && a.start === b.start && a.task?.id === b.task?.id
 const why = (err: Refused) => err.message + (err.reason ? ' ClickUp\'s stated reason: "' + err.reason + '"' : '')
+// A native ID mixes digits in 6+ characters. A custom ID looks like DEV-123.
+export const isRef = (q: string) => /^https?:/i.test(q) || /^[a-z0-9]+-\d+$/i.test(q) || /^(?=.*\d)[a-z0-9]{6,12}$/i.test(q)
 const conflict = () => new Problem('Another session changed the timer or task. Refresh to see its latest state.')
 
 // The mod host instantiates register once per session. Only small, explicit
@@ -171,6 +174,13 @@ export function tracker(token: string, cwd: string) {
     if (!s.team) return
     await publish(io)
     s.assigned = await cached(io, key('assigned'), refresh ? 0 : 5 * minute, () => api.assigned(team(), user))
+    if (refresh && s.open) await expand(api, s.open)
+  }
+
+  async function expand(api: Api, task: Task) {
+    const { parent, subs } = await api.subtasks(team(), task.id)
+    s.subs = { ...s.subs, [parent.id]: subs }
+    s.open = parent
   }
 
   async function choose(io: Host, task: Task) {
@@ -213,6 +223,10 @@ export function tracker(token: string, cwd: string) {
     s.muted = false
     await start(io, api, expected, check)
   })
+  const begin = (task: Task): Work => async (io, api) => {
+    await choose(io, task)
+    await resume(task)(io, api)
+  }
   const stop = (expected: Timer): Work => async (io, api) => locked(io, async check => {
     const active = await current(io, api)
     if (!active || !same(expected, active)) throw conflict()
@@ -231,9 +245,31 @@ export function tracker(token: string, cwd: string) {
     first = false
   })
 
-  const create = (list: Item, title: string): Work => async (io, api) => {
+  const titled = (title: string) => {
     const name = title.trim()
     if (!name || name.length > 256 || /pk_\S{6,}/i.test(name)) throw new Problem('Enter a short task title without credentials.')
+    return name
+  }
+  const addSub = (parent: Task, title: string): Work => async (io, api) => {
+    const name = titled(title)
+    const list = parent.list
+    if (!list) throw new Problem('The list of this task is unknown. Add the subtask in ClickUp.')
+    await locked(io, async check => {
+      await check()
+      let made: Task
+      try { made = await api.create(team(), list, name, user, { parent: parent.id }) }
+      catch (err) {
+        if (err instanceof Refused) throw new Problem('Subtask not created. ' + err.message)
+        throw new Problem('Creation unconfirmed. Refresh before submitting again.')
+      }
+      made = { ...made, parent: { id: parent.id, name: parent.name } }
+      s.subs = { ...s.subs, [parent.id]: [...(s.subs[parent.id] ?? []), made] }
+      s.note = 'Added ' + made.name + '.'
+      await io.remove(key('assigned'))
+    })
+  }
+  const create = (list: Item, title: string): Work => async (io, api) => {
+    const name = titled(title)
     await locked(io, async check => {
       if (s.list?.id !== list.id || await current(io, api)) throw new Problem('Check the list and stop any running timer first. Nothing created.')
       let made: Task
@@ -241,6 +277,7 @@ export function tracker(token: string, cwd: string) {
       try { made = await api.create(team(), list, name, user) }
       catch { throw new Problem('Creation unconfirmed. Check the list before submitting again.') }
       s.tab = 'tasks'
+      s.query = ''
       s.note = 'Created ' + made.name + '.'
       await remember(io, made)
       if (s.assigned) s.assigned = unique([made, ...s.assigned]).slice(0, 100)
@@ -255,9 +292,40 @@ export function tracker(token: string, cwd: string) {
     if (select) await choose(io, detail.task)
     s.detail = { task: { id: detail.task.id, name: detail.task.name }, missing: detail.missing }
   }
+  // One box: a link or ID selects that task, anything else filters.
+  const search = (text: string): Work => async (io, api) => {
+    const q = text.trim().slice(0, 256)
+    if (/pk_\S{6,}/i.test(q)) throw new Problem('Use a task title, link or ID here.')
+    s.query = q
+    if (!isRef(q)) return
+    await publish(io)
+    await inspect(io, api, q, true)
+    s.query = ''
+  }
   async function setList(io: Host, list: Item) {
     await io.set(key('list:' + cwd), list)
     s.list = list
+    s.picker = null
+  }
+  const togglePicker: Work = async (io, api) => {
+    if (s.picker) { s.picker = null; return }
+    const spaces = await cached(io, key('spaces'), 10 * minute, () => api.spaces(team()))
+    s.picker = { spaces, space: 'mine', folder: '', folders: [], lists: [], inFolder: [] }
+  }
+  // Spaces load one at a time, so a large workspace never costs a crawl.
+  const openSpace = (space: string): Work => async (io, api) => {
+    if (!s.picker) return
+    const closed = { ...s.picker, space: '', folder: '', folders: [], lists: [], inFolder: [] }
+    if (space === s.picker.space) { s.picker = closed; return }
+    const found = space === 'mine' ? { folders: [], lists: [] } : await cached(io, key('space:' + space), 10 * minute,
+      () => space === 'shared' ? api.shared(team()) : api.lists(space))
+    s.picker = { ...closed, space, ...found }
+  }
+  const openFolder = (folder: string): Work => async (io, api) => {
+    if (!s.picker) return
+    if (s.picker.folder === folder) { s.picker = { ...s.picker, folder: '', inFolder: [] }; return }
+    const inFolder = await cached(io, key('in:' + folder), 10 * minute, () => api.folderLists(folder))
+    s.picker = { ...s.picker, folder, inFolder }
   }
   async function mentions(io: Host, api: Api, source: 'selected' | 'recent' | 'list' | 'watched') {
     const now = await io.now()
@@ -423,7 +491,7 @@ export function tracker(token: string, cwd: string) {
       if (busy || !ready) { pendingPane = true; return }
       return run(io, 'Loading tasks…', loadPane)
     },
-    run, resume, stop, create, choose, inspect, setList, mentions, loadPane,
+    run, resume, begin, stop, create, addSub, search, togglePicker, openSpace, openFolder, choose, inspect, setList, mentions, loadPane,
     async tick(io: Host) {
       if (busy || !s.team || !s.status) return
       const latest = await io.get(key('current')) as Snapshot | undefined
@@ -443,10 +511,14 @@ export function tracker(token: string, cwd: string) {
       first = false
       await loadPane(io, api)
     },
+    toggleOpen: (task: Task): Work => async (_, api) => {
+      if (s.open?.id === task.id) s.open = null
+      else await expand(api, task)
+    },
     changeTeam: () => { s.team = null; s.status = null; first = false },
-    edit: (patch: Partial<Pick<Screen, 'query' | 'tab' | 'muted' | 'mentionPage'>>) => {
-      if (patch.query && /pk_\S{6,}/i.test(patch.query)) throw new Problem('Use a task title or status here.')
+    edit: (patch: Partial<Pick<Screen, 'query' | 'tab' | 'muted' | 'mentionPage' | 'all'>>) => {
       Object.assign(s, patch)
+      if (patch.tab) s.picker = null
       if (s.muted) first = false
     },
     listInput: async (io: Host, api: Api, text: string) => setList(io, await api.list(team(), listRef(text, team()))),

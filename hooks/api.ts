@@ -41,10 +41,13 @@ function item(value: unknown, numeric = true): Item {
 function task(value: unknown, team: string): Task {
   const t = row(value)
   if (t.team_id != null && String(t.team_id) !== team) throw new Problem('This task belongs to another workspace.')
+  const status = typeof t.status === 'object' && t.status ? row(t.status) : { status: t.status }
   return {
     ...item(t, false),
     list: t.list ? item(t.list) : null,
-    status: label(typeof t.status === 'object' && t.status ? row(t.status).status : t.status),
+    status: label(status.status),
+    ...(t.parent ? { parent: { id: id(t.parent), name: '' } } : {}),
+    ...(status.type === 'closed' || status.type === 'done' ? { done: true } : {}),
   }
 }
 export function timer(data: unknown, team: string): Timer | null {
@@ -147,6 +150,24 @@ export function client($: EngineInterface, token: string) {
       if (String(data.id) !== listId || data.archived) throw invalid()
       return item(data)
     },
+    async spaces(team: string) {
+      return rows((await call('/team/' + id(team, true) + '/space?archived=false')).spaces).map(s => item(s))
+    },
+    async lists(spaceId: string) {
+      const space = '/space/' + id(spaceId, true)
+      const folders = rows((await call(space + '/folder?archived=false')).folders)
+      const loose = rows((await call(space + '/list?archived=false')).lists)
+      return { folders: folders.map(f => item(f)), lists: loose.map(l => item(l)) }
+    },
+    // Folder responses do not reliably carry their lists, and shared ones never do.
+    async folderLists(folderId: string) {
+      return rows((await call('/folder/' + id(folderId, true) + '/list?archived=false')).lists).map(l => item(l))
+    },
+    // Lists and folders shared one by one, outside the spaces the user belongs to.
+    async shared(team: string) {
+      const data = row((await call('/team/' + id(team, true) + '/shared')).shared)
+      return { folders: rows(data.folders ?? []).map(f => item(f)), lists: rows(data.lists ?? []).map(l => item(l)) }
+    },
     async statuses(listId: string) {
       const data = await call('/list/' + id(listId, true))
       return Array.isArray(data.statuses) ? rows(data.statuses).map(s => label(s.status)).filter(Boolean) : []
@@ -180,6 +201,17 @@ export function client($: EngineInterface, token: string) {
       const type = data.status && typeof data.status === 'object' ? row(data.status).type : ''
       const open = String(data.team_id) === team && !data.archived && (type === 'open' || type === 'custom')
       return { task: found, missing, open }
+    },
+    async subtasks(team: string, parentId: string) {
+      const data = await call('/task/' + id(parentId) + '?include_subtasks=true')
+      const parent = task(data, team)
+      if (parent.id !== parentId) throw invalid()
+      // Subtasks carry no list of their own in this response.
+      const subs = rows(data.subtasks ?? []).slice(0, 100).map(t => {
+        const sub = task(t, team)
+        return { ...sub, list: sub.list ?? parent.list, parent: { id: sub.parent?.id ?? parent.id, name: sub.parent && sub.parent.id !== parent.id ? '' : parent.name } }
+      })
+      return { parent, subs }
     },
     async create(team: string, list: Item, name: string, user: string, extra: Row = {}) {
       const assignee = Number(id(user, true))

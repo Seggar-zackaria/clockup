@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
-import type { Screen, Task } from '../types'
+import type { Item, Screen, Task } from '../types'
 import { Problem } from './api'
-import { view, services, tracker, unique } from './tracker'
+import { isRef, view, services, tracker, unique } from './tracker'
 
 type Work = Parameters<ReturnType<typeof tracker>['run']>[2]
 const clip = (s: string, n = 42) => s.length > n ? s.slice(0, n - 1) + '…' : s
@@ -125,7 +125,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: 'clickup' }, async ($, e) => {
-    const { Box, Text, Button, Input, Select, Link } = $.ui.resolve(e)
+    const { Box, Text, Button, Input, Link } = $.ui.resolve(e)
     if (!token) return (
       <Box flexDirection="column" gap="sm">
         <Text bold>Connect your ClickUp account</Text>
@@ -158,117 +158,264 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
-    const known = unique([cur?.task, pick?.task, ...s.recent, ...(s.assigned ?? [])])
+    const loaded = Object.values(s.subs).flat()
+    const base = unique([cur?.task, pick?.task, ...s.recent, ...(s.assigned ?? [])])
+    // The timer response may omit the list and parent. Fill them from any other copy.
+    const copies = [...(s.open ? [s.open] : []), ...loaded, ...(s.assigned ?? []), ...s.recent]
+    const fill = (t: Task): Task => {
+      const parent = t.parent ?? copies.find(c => c.id === t.id && c.parent)?.parent
+      return { ...t, list: t.list ?? copies.find(c => c.id === t.id && c.list)?.list ?? null, ...(parent ? { parent } : {}) }
+    }
+    const known = base.map(fill)
+    const names = new Map([...known, ...loaded, ...(s.open ? [s.open] : [])].map(t => [t.id, t.name] as const))
+    const parentOf = (t: Task) => {
+      return t.parent ? t.parent.name || names.get(t.parent.id) || '' : ''
+    }
     const lists = new Map(known.flatMap(t => t.list ? [[t.list.id, t.list] as const] : []))
-    const results = unique(s.assigned ?? []).filter(t =>
-      [t.name, t.id, t.list?.name, t.status].join(' ').toLowerCase().includes(s.query.toLowerCase()))
+    const query = isRef(s.query) ? '' : s.query
+    const open = query ? null : s.open
+    const subs = open ? s.subs[open.id] ?? [] : []
+    const found = query
+      ? unique([...known, ...loaded]).filter(t => [t.name, t.id, t.list?.name, t.status, parentOf(t)].join(' ').toLowerCase().includes(query.toLowerCase()))
+      : known.filter(t => !subs.some(sub => sub.id === t.id))
+    const top = found.slice(0, s.all ? 50 : 6)
+    const shown = open && !top.some(t => t.id === open.id) ? [open, ...top] : top
     const matches = s.checks.filter(c => c.hit).map(c => c.task)
     const from = s.mentionPage * 6
-    const buttons = (tasks: Task[], prefix: string) => tasks.map(t => (
-      <Button key={prefix + t.id} onPress={action(io => model.choose(io, t))}>
-        {t.id === pick?.task.id ? '✓ ' : ''}{clip(t.name, 52)}
-        <Text dimColor>{'  ' + clip([t.list?.name, t.status].filter(Boolean).join(' · '), 28)}</Text>
-      </Button>
-    ))
-    const target = cur?.task ?? pick?.task
+    const current = cur?.task ?? pick?.task
+    const target = current && fill(current)
     const detail = s.detail && target?.id === s.detail.task.id ? s.detail : null
     const scan = (source: 'recent' | 'selected' | 'list' | 'watched') =>
       action((io, api) => model.mentions(io, api, source), 'Checking recent comments…')
 
+    const progress = (t: Task) => {
+      const all = s.subs[t.id]
+      if (!all?.length) return ''
+      const done = all.filter(sub => sub.done).length
+      // ClickUp does not document whether closed subtasks are returned, so never show "0 done".
+      return done ? done + ' of ' + all.length + ' done' : all.length + (all.length === 1 ? ' subtask' : ' subtasks')
+    }
+    const card = (t: Task, key: string, isSub = false) => {
+      const running = t.id === cur?.task?.id
+      const nested = isSub || !!t.parent
+      const meta = [!isSub && t.parent && (parentOf(t) ? 'in ' + parentOf(t) : 'Subtask'), !isSub && t.list?.name, t.status, progress(t),
+        t.id === pick?.task.id && 'selected'].filter(Boolean).join(' · ')
+      return (
+        <Button key={key} plain onPress={action(io => model.choose(io, t))}>
+          <Box key={'row-' + key} flexDirection="column" paddingX="xs" hover={{ backgroundColor: 'userMessageBackground' }}>
+            <Text weight={running || t.id === pick?.task.id ? 'semibold' : 'regular'} color={running ? 'success' : undefined}
+              dimColor={!!t.done && !running} wrap="truncate-end">
+              <Text color={running ? 'success' : nested ? 'subtle' : 'suggestion'}>{nested ? '↳ ' : '▣ '}</Text>{running ? '● ' : t.done ? '✓ ' : ''}{t.name}
+            </Text>
+            {meta && <Text dimColor size="caption" wrap="truncate-end">{meta}</Text>}
+          </Box>
+        </Button>
+      )
+    }
+    const startButton = (t: Task) => !cur && s.status && !t.done &&
+      <Button key={'start-' + t.id} label={'Start ' + t.name} onPress={action(model.begin(t), 'Checking timer…')}><Text>Start</Text></Button>
+    // One fixed first column for every row, so names line up and what opens sits under its parent's name.
+    const taskRow = (t: Task) => (
+      <Box flexDirection="row" alignItems="flex-start" gap="xs">
+        <Box width={4} flexShrink={0} flexDirection="row" justifyContent="center">
+          {!t.parent && !query && (
+            <Button key={'open-' + t.id} plain label={(open?.id === t.id ? 'Hide' : 'Show') + ' subtasks of ' + t.name}
+              onPress={action(model.toggleOpen(t), 'Loading subtasks…')}><Text dimColor>{open?.id === t.id ? '▾' : '▸'}</Text></Button>
+          )}
+        </Box>
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} gap="xs">
+          <Box flexDirection="row" alignItems="center" gap="xs">
+            <Box flexGrow={1} flexShrink={1} minWidth={0}>{card(t, 'task-' + t.id)}</Box>
+            {startButton(t)}
+          </Box>
+          {open?.id === t.id && (
+            <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="promptBorder" padding="sm">
+              {!subs.length && <Text dimColor>No subtasks yet.</Text>}
+              {[...subs.filter(sub => !sub.done), ...subs.filter(sub => sub.done)].map(sub => (
+                <Box flexDirection="row" alignItems="center" gap="xs">
+                  <Box flexGrow={1} flexShrink={1} minWidth={0}>{card(sub, 'sub-' + sub.id, true)}</Box>
+                  {startButton(sub)}
+                </Box>
+              ))}
+              {/* A new key after each add gives an empty field, so Enter cannot add it twice. */}
+              <Input key={'add-' + open.id + '-' + subs.length} placeholder="Add a subtask" submitLabel="add"
+                onSubmit={v => action(model.addSub(open, v), 'Adding subtask…')()} />
+            </Box>
+          )}
+        </Box>
+      </Box>
+    )
+    const picker = s.picker
+    const listButton = (l: Item) => (
+      <Button key={'pick-' + l.id} plain onPress={action(io => model.setList(io, l))}>{(l.id === list?.id ? '✓ ' : '') + l.name}</Button>
+    )
+    const listPicker = (
+      <Box flexDirection="column" gap="xs">
+        <Button key="list" onPress={action(model.togglePicker, 'Loading spaces…')}>{(list ? clip(list.name, 46) : 'Choose a list') + (picker ? ' ▴' : ' ▾')}</Button>
+        {picker && (
+          <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="promptBorder" padding="sm">
+            {[{ id: 'mine', name: 'Lists of my tasks' }, ...picker.spaces, { id: 'shared', name: 'Shared with me' }].map(space => (
+              <Box flexDirection="column" gap="xs">
+                <Button key={'space-' + space.id} plain onPress={action(model.openSpace(space.id), 'Loading lists…')}>
+                  {(picker.space === space.id ? '▾ ' : '▸ ') + space.name}
+                </Button>
+                {picker.space === space.id && (
+                  <Box flexDirection="column" gap="xs" paddingLeft="lg">
+                    {picker.folders.map(f => (
+                      <Box flexDirection="column" gap="xs">
+                        <Button key={'folder-' + f.id} plain onPress={action(model.openFolder(f.id), 'Loading lists…')}>
+                          {(picker.folder === f.id ? '▾ ' : '▸ ') + f.name}
+                        </Button>
+                        {picker.folder === f.id && <Box flexDirection="column" gap="xs" paddingLeft="lg">
+                          {picker.inFolder.map(listButton)}
+                          {!picker.inFolder.length && <Text dimColor>No lists here.</Text>}
+                        </Box>}
+                      </Box>
+                    ))}
+                    {(space.id === 'mine' ? [...lists.values()] : picker.lists).map(listButton)}
+                    {!picker.folders.length && !(space.id === 'mine' ? lists.size : picker.lists.length) && <Text dimColor>No lists here.</Text>}
+                  </Box>
+                )}
+              </Box>
+            ))}
+            <Input key="list-id" placeholder="Or paste a list link or ID" submitLabel="use list"
+              onSubmit={v => action((io, api) => model.listInput(io, api, v), 'Finding list…')()} />
+          </Box>
+        )}
+      </Box>
+    )
+    const back = (title: string) => (
+      <Box flexDirection="row" alignItems="center" gap="sm">
+        <Button key="tasks" onPress={edit({ tab: 'tasks' })}>← Tasks</Button>
+        <Text weight="semibold">{title}</Text>
+      </Box>
+    )
+
     return (
       <Box flexDirection="column" gap="md">
-        <Box flexDirection="column" gap="xs" borderStyle="round" borderColor={cur ? 'success' : 'warning'} padding="sm">
-          <Text bold color={cur ? 'success' : 'warning'}>{heading(s, now)}</Text>
-          {cur?.task && <Link href={link(cur.task)} label={cur.task.name} />}
-          {pick && pick.task.id !== cur?.task?.id && <Link href={link(pick.task)} label={'Selected · ' + pick.task.name} />}
-          <Box flexDirection="row" gap="sm" flexWrap="wrap">
-            {cur && <Button key="stop" onPress={action(model.stop(cur), 'Checking timer…')}>Stop timer</Button>}
-            {!cur && s.status && pick && <Button key="resume" variant="primary" onPress={action(model.resume(pick.task), 'Checking timer…')}>Start timer</Button>}
-            {cur?.task && cur.task.id !== pick?.task.id && <Button key="use" onPress={action(io => model.choose(io, cur.task!))}>Keep for folder</Button>}
-            <Button key="refresh" onPress={refresh}>Refresh</Button>
-            {!cur && <Button key="mute" onPress={edit({ muted: !s.muted })}>{s.muted ? 'Show reminder' : 'Mute this session'}</Button>}
+        <Box flexDirection="row" alignItems="center" gap="sm">
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+            <Text size="title" weight="semibold" tabular color={cur ? 'success' : 'subtle'}>
+              {cur ? elapsed(cur.start, now) : !s.status ? 'Timer unknown' : s.muted ? 'Reminders paused' : 'No timer'}
+            </Text>
+            {target ? <Link href={link(target)} label={target.name} /> : <Text>{cur ? 'Untitled timer' : 'Pick a task below to start.'}</Text>}
+            {target && <Text dimColor size="caption" wrap="truncate-end">
+              {[!cur && 'Selected', target.parent && (parentOf(target) ? 'in ' + parentOf(target) : 'Subtask'), target.list?.name].filter(Boolean).join(' · ')}
+            </Text>}
+            {cur && pick && pick.task.id !== cur.task?.id && <Text dimColor size="caption" wrap="truncate-end">Next: {pick.task.name}</Text>}
+            {s.status && now - s.status.at >= 5 * 60_000 && <Text color="warning" size="caption">Status is old. Refresh to check.</Text>}
           </Box>
-          {banner}
+          {cur && <Button key="stop" variant="primary" onPress={action(model.stop(cur), 'Checking timer…')}>Stop</Button>}
+          {!cur && s.status && pick && <Button key="resume" variant="primary" onPress={action(model.resume(pick.task), 'Checking timer…')}>Start</Button>}
         </Box>
+        {(s.error || s.note || s.busy) && banner}
 
-        <Box flexDirection="row" gap="sm" flexWrap="wrap">
-          <Button key="tasks" variant={s.tab === 'tasks' ? 'primary' : 'secondary'} onPress={edit({ tab: 'tasks' })}>Pick task</Button>
-          <Button key="new" variant={s.tab === 'new' ? 'primary' : 'secondary'} onPress={edit({ tab: 'new' })}>New task</Button>
-          {s.teams.length > 1
-            ? <Button key="workspace" onPress={action(async () => model.changeTeam())}>{clip(s.team.name, 22)} ▾</Button>
-            : <Text dimColor>{s.team.name}</Text>}
-        </Box>
         {s.tab === 'tasks' && (
           <Box flexDirection="column" gap="sm">
-            <Input key="lookup" label="Task" placeholder="Paste task URL or ID" submitLabel="select"
-              onSubmit={v => action((io, api) => model.inspect(io, api, v, true), 'Finding task…')()} />
-            <Text bold>@mentions · Saved comment matches</Text>
-            {buttons(matches.slice(from, from + 6), 'mention-')}
-            {from > 0 && <Button key="back" onPress={edit({ mentionPage: s.mentionPage - 1 })}>Previous mentions</Button>}
-            {matches.length > from + 6 && <Button key="more" onPress={edit({ mentionPage: s.mentionPage + 1 })}>More mentions</Button>}
-            {!matches.length && <Text dimColor>No verified mentions saved yet.</Text>}
-            <Box flexDirection="row" gap="xs" flexWrap="wrap">
-              {known.length > 0 && <Button key="scan" onPress={scan('recent')}>Check next 4</Button>}
-              {pick && <Button key="scan-one" onPress={scan('selected')}>Recheck selected</Button>}
+            <Input key="search" value={s.query} placeholder="Search, paste a link or name a new task" submitLabel="search"
+              onSubmit={v => action(model.search(v), isRef(v.trim()) ? 'Finding task…' : '')()} />
+            <Box flexDirection="row" alignItems="center" gap="sm">
+              <Text weight="semibold">{query ? found.length + (found.length === 1 ? ' match' : ' matches') : 'Up next'}</Text>
+              {s.query && <Button key="clear" onPress={edit({ query: '' })}>Clear</Button>}
             </Box>
-            <Text dimColor>Checks up to 25 comments per task, starting with selected, recent and assigned tasks. For the full feed use ClickUp Inbox → Mentions.</Text>
-            {s.recent.length > 0 && <Text bold>Recent</Text>}
-            {buttons(s.recent.slice(0, 4), 'recent-')}
-          </Box>
-        )}
-
-        <Box flexDirection="column" gap="xs">
-          <Text bold>{s.tab === 'new' ? 'Create and start' : 'Check one list for mentions'}</Text>
-          {lists.size > 0 && (
-            <Select key="list" label="List" value={list?.id ?? ''}
-              options={[{ value: '', label: 'Choose a list' }, ...[...(list ? [list] : []), ...[...lists.values()].filter(l => l.id !== list?.id)]
-                .slice(0, 63).map(l => ({ value: l.id, label: clip(l.name, 46) + ' · ' + l.id }))]}
-              onSelect={v => { const l = lists.get(v); if (l) action(io => model.setList(io, l))() }} />
-          )}
-          <Input key="list-id" label="Other list" placeholder="List ID or link" submitLabel="use list"
-            onSubmit={v => action((io, api) => model.listInput(io, api, v), 'Finding list…')()} />
-          {list && <Text dimColor>{list.name} · {list.id}</Text>}
-          {s.tab === 'tasks' && list && (
-            <Box flexDirection="row" gap="sm" flexWrap="wrap">
-              <Button key="scan-list" onPress={scan('watched')}>Next 4 watched</Button>
-              <Button key="scan-any" onPress={scan('list')}>Next 4 in list</Button>
-            </Box>
-          )}
-          {s.tab === 'new' && (cur ? <Text>Stop the current timer first.</Text> : !list ? <Text>Choose a list first.</Text> :
-            s.status && <Input key="name" label="Title" placeholder="New task assigned to me" submitLabel="create + start"
-              onSubmit={v => action(model.create(list, v), 'Creating task…')()} />)}
-        </Box>
-
-        {s.tab === 'tasks' && (
-          <Box flexDirection="column" gap="xs">
-            <Text bold>Assigned to me</Text>
-            {s.assigned && s.assigned.length > 0 && <Input key="filter" label="Filter" value={s.query} placeholder="Task, status or list"
-              onSubmit={v => edit({ query: v.trim().slice(0, 120) })()} />}
-            {buttons(results.slice(0, 12), 'assigned-')}
-            {s.assigned && !results.length && <Text dimColor>No matches in the loaded assignments.</Text>}
-            {results.length > 12 && <Text dimColor>Showing 12 of {results.length}. Filter the first page or paste a task link.</Text>}
-          </Box>
-        )}
-        {pick && (
-          <Box flexDirection="column" gap="xs">
-            <Text bold>Auto-start · {pick.auto ? 'On' : 'Off'}</Text>
-            <Text dimColor>{clip(pick.task.name)} · {cwd}</Text>
-            <Text dimColor>On the first typed prompt in a new session here, start only this open task if idle. Stopping it here or selecting another task turns this off.</Text>
-            <Button key="auto" onPress={action(model.toggle(pick))}>{pick.auto ? 'Turn off auto-start' : 'Enable for this task and folder'}</Button>
-          </Box>
-        )}
-        {target && (
-          <Box flexDirection="column" gap="xs">
-            {detail && <Text>{detail.missing.length ? 'Consider adding ' + detail.missing.join(' and ') : 'Description and image found.'}</Text>}
-            <Button key="check" onPress={action((io, api) => model.inspect(io, api, target.id, false), 'Checking task…')}>Check description and images</Button>
-            {detail?.missing.includes('a description') && (
-              <Button key="draft" onPress={() => void $.prompt.fill({ mode: 'replace', text:
-                'Draft a description for ' + link(target) + ' based on this session, including changes and how to test. Show me the draft without updating ClickUp.' })}>
-                Draft in composer
-              </Button>
+            {shown.map(taskRow)}
+            {!query && !shown.length && s.assigned && <Text dimColor>No open tasks assigned to you. Paste a link or type a title above.</Text>}
+            {found.length > 6 && <Button key="all" onPress={edit({ all: !s.all })}>{s.all ? 'Show fewer' : 'Show all ' + found.length}</Button>}
+            {s.all && found.length > 50 && <Text dimColor>Showing 50 of {found.length}. Search to narrow.</Text>}
+            {query && (
+              <Box flexDirection="row" alignItems="center" gap="sm">
+                <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+                  <Text wrap="truncate-end">Create “{query}”</Text>
+                  <Text dimColor size="caption" wrap="truncate-end">
+                    {cur ? 'Stop the current timer first.' : list ? 'In ' + list.name + ' · assigned to me' : 'Choose a list in Settings first.'}
+                  </Text>
+                </Box>
+                {!cur && list && s.status && <Button key="create" onPress={action(model.create(list, query), 'Creating task…')}>Create + start</Button>}
+              </Box>
             )}
           </Box>
         )}
+
+        {s.tab === 'mentions' && (
+          <Box flexDirection="column" gap="md">
+            {back('Mentions')}
+            <Box flexDirection="column" gap="xs">
+              {matches.slice(from, from + 6).map(t => card(t, 'mention-' + t.id))}
+              {!matches.length && <Text dimColor>No verified mentions saved yet.</Text>}
+              <Box flexDirection="row" gap="xs" flexWrap="wrap">
+                {from > 0 && <Button key="back" onPress={edit({ mentionPage: s.mentionPage - 1 })}>Previous</Button>}
+                {matches.length > from + 6 && <Button key="more" onPress={edit({ mentionPage: s.mentionPage + 1 })}>More</Button>}
+              </Box>
+            </Box>
+            <Box flexDirection="column" gap="xs">
+              <Text weight="semibold">Check my tasks</Text>
+              <Box flexDirection="row" gap="xs" flexWrap="wrap">
+                {known.length > 0 && <Button key="scan" onPress={scan('recent')}>Check next 4</Button>}
+                {pick && <Button key="scan-one" onPress={scan('selected')}>Recheck selected</Button>}
+              </Box>
+            </Box>
+            <Box flexDirection="column" gap="xs">
+              <Text weight="semibold">Check a list</Text>
+              {listPicker}
+              {list && (
+                <Box flexDirection="row" gap="xs" flexWrap="wrap">
+                  <Button key="scan-list" onPress={scan('watched')}>Next 4 watched</Button>
+                  <Button key="scan-any" onPress={scan('list')}>Next 4 in list</Button>
+                </Box>
+              )}
+            </Box>
+            <Text dimColor>Reads the latest 25 comments per task. Full feed: ClickUp Inbox → Mentions.</Text>
+          </Box>
+        )}
+
+        {s.tab === 'settings' && (
+          <Box flexDirection="column" gap="md">
+            {back('Settings')}
+            <Box flexDirection="column" gap="xs">
+              <Text weight="semibold">List for new tasks and mention checks</Text>
+              {listPicker}
+            </Box>
+            {pick && (
+              <Box flexDirection="column" gap="xs">
+                <Text weight="semibold">Auto-start · {pick.auto ? 'On' : 'Off'}</Text>
+                <Text dimColor>{clip(pick.task.name)} · {cwd}</Text>
+                <Text dimColor>On the first typed prompt in a new session here, start only this open task if idle. Stopping it here or selecting another task turns this off.</Text>
+                <Button key="auto" onPress={action(model.toggle(pick))}>{pick.auto ? 'Turn off auto-start' : 'Enable for this task and folder'}</Button>
+              </Box>
+            )}
+            {target && (
+              <Box flexDirection="column" gap="xs">
+                <Text weight="semibold">Task quality</Text>
+                <Text dimColor>{detail ? (detail.missing.length ? 'Consider adding ' + detail.missing.join(' and ') : 'Description and image found.') : clip(target.name)}</Text>
+                <Button key="check" onPress={action((io, api) => model.inspect(io, api, target.id, false), 'Checking task…')}>Check description and images</Button>
+                {detail?.missing.includes('a description') && (
+                  <Button key="draft" onPress={() => void $.prompt.fill({ mode: 'replace', text:
+                    'Draft a description for ' + link(target) + ' based on this session, including changes and how to test. Show me the draft without updating ClickUp.' })}>
+                    Draft in composer
+                  </Button>
+                )}
+              </Box>
+            )}
+            {!cur && (
+              <Box flexDirection="column" gap="xs">
+                <Text weight="semibold">Idle reminder</Text>
+                <Button key="mute" onPress={edit({ muted: !s.muted })}>{s.muted ? 'Show reminder' : 'Mute this session'}</Button>
+              </Box>
+            )}
+            <Box flexDirection="column" gap="xs">
+              <Text weight="semibold">Workspace</Text>
+              {s.teams.length > 1
+                ? <Button key="workspace" onPress={action(async () => model.changeTeam())}>{clip(s.team.name, 22)} ▾</Button>
+                : <Text dimColor>{s.team.name}</Text>}
+            </Box>
+          </Box>
+        )}
+
+        <Box flexDirection="row" gap="xs" flexWrap="wrap">
+          {s.tab !== 'mentions' && <Button key="mentions" onPress={edit({ tab: 'mentions' })}>{'Mentions' + (matches.length ? ' ' + matches.length : '')}</Button>}
+          {s.tab !== 'settings' && <Button key="settings" onPress={edit({ tab: 'settings' })}>Settings</Button>}
+          <Button key="refresh" onPress={refresh}>Refresh</Button>
+        </Box>
       </Box>
     )
   })
