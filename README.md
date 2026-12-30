@@ -7,6 +7,8 @@
 
 ClockUp puts a timer above the Claude Code composer. Open **ClickUp** or type `/clickup` to pick a task. When you come back to the same project folder, **Resume** is one click away. If you already have a timer running, ClockUp shows it without starting another.
 
+[What’s new in v1.3.3](RELEASE_NOTES.md) · Subtask timers, one-click starts and shared lists
+
 ## Install
 
 **Version 1.3.3** was tested with Claude Code **2.1.358**. Use that build or a newer version with [mod support](https://code.claude.com/docs/en/plugins/mods/overview). Check with `claude --version`. Older builds such as 2.1.317 reject the `tool.run` event and cannot load this release.
